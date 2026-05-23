@@ -14578,11 +14578,19 @@ def main(
                     # Close the streaming box if it's still open
                     if getattr(cli, '_stream_box_opened', False):
                         cli._flush_stream()
+                    # Ensure all output (Rich console + stdio) is flushed before exit.
+                    cli.console.file.flush()
+                    sys.stdout.flush()
+                    sys.stderr.flush()
                     # Print compact session stats (like quiet mode but to stdout)
                     cli._print_compact_exit_summary()
 
-                    # Ensure proper exit code
-                    sys.exit(1 if isinstance(result, dict) and result.get("failed") else 0)
+                    # Ensure proper exit code — but don't use sys.exit(0) as it
+                    # can race with Rich buffer flushes.  Return instead so the
+                    # enclosing main() exits cleanly.
+                    if isinstance(result, dict) and result.get("failed"):
+                        sys.exit(1)
+                    return
 
             # Exit with error code if credentials or agent init fails
             sys.exit(1)

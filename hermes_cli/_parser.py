@@ -277,6 +277,11 @@ def build_top_level_parser():
         help="Quiet mode for programmatic use: suppress banner, spinner, and tool previews. Only output the final response and session info.",
     )
     chat_parser.add_argument(
+        "--semi-quiet",
+        action="store_true",
+        help="Semi-quiet mode: suppress banner but show agent activity and compact stats. Middle ground between normal and quiet mode.",
+    )
+    chat_parser.add_argument(
         "--resume",
         "-r",
         metavar="SESSION_ID",

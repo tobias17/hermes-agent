@@ -545,6 +545,10 @@ def load_cli_config() -> Dict[str, Any]:
                 # CLI: always export (overrides stale .env or inherited values)
                 os.environ[env_var] = str(terminal_config[config_key])
                 continue
+            # TERMINAL_DOCKER_VOLUMES is per-call: honour a pre-existing env
+            # var so the user can set it dynamically without touching config.yaml.
+            if env_var == "TERMINAL_DOCKER_VOLUMES" and env_var in os.environ:
+                continue
             if _file_has_terminal_config or env_var not in os.environ:
                 val = terminal_config[config_key]
                 if isinstance(val, (list, dict)):
@@ -2617,6 +2621,7 @@ class HermesCLI:
         max_turns: int = None,
         verbose: bool = False,
         compact: bool = False,
+        semi_quiet: bool = False,
         resume: str = None,
         checkpoints: bool = False,
         pass_session_id: bool = False,
@@ -2634,6 +2639,7 @@ class HermesCLI:
             max_turns: Maximum tool-calling iterations shared with subagents (default: 90)
             verbose: Enable verbose logging
             compact: Use compact display mode
+            semi_quiet: Suppress banner but show agent activity (for single-query mode)
             resume: Session ID to resume (restores conversation history from SQLite)
             pass_session_id: Include the session ID in the agent's system prompt
         """
@@ -2641,6 +2647,7 @@ class HermesCLI:
         self.console = Console()
         self.config = CLI_CONFIG
         self.compact = compact if compact is not None else CLI_CONFIG["display"].get("compact", False)
+        self.semi_quiet = semi_quiet
         # tool_progress: "off", "new", "all", "verbose" (from config.yaml display section)
         # YAML 1.1 parses bare `off` as boolean False — normalise to string.
         _raw_tp = CLI_CONFIG["display"].get("tool_progress", "all")
@@ -11612,6 +11619,48 @@ class HermesCLI:
                 goodbye = "Goodbye! ⚕"
             print(goodbye)
 
+    def _print_compact_exit_summary(self):
+        """Print a compact session summary for semi-quiet mode.
+
+        Similar to quiet mode's stderr output but includes basic stats
+        in a single line format suitable for both human and machine parsing.
+        """
+        import sys
+        msg_count = len(self.conversation_history)
+        if msg_count > 0:
+            user_msgs = len([m for m in self.conversation_history if m.get("role") == "user"])
+            tool_calls = len([m for m in self.conversation_history if m.get("role") == "tool" or m.get("tool_calls")])
+            elapsed = datetime.now() - self.session_start
+            total_seconds = int(elapsed.total_seconds())
+            # Compact duration: show only the largest unit
+            if total_seconds >= 3600:
+                duration_str = f"{total_seconds // 3600}h"
+            elif total_seconds >= 60:
+                duration_str = f"{total_seconds // 60}m"
+            else:
+                duration_str = f"{total_seconds}s"
+
+            # Look up session title
+            session_title = None
+            if self._session_db:
+                try:
+                    session_title = self._session_db.get_session_title(self.session_id)
+                except Exception:
+                    pass
+
+            print()
+            # Single-line compact summary
+            if session_title:
+                print(f"session_id: {self.session_id}  title: {session_title}")
+            else:
+                print(f"session_id: {self.session_id}")
+            # Flush to ensure all output is written
+            sys.stdout.flush()
+        else:
+            print()
+            print(f"session_id: {self.session_id}")
+            sys.stdout.flush()
+
     def _get_tui_prompt_symbols(self) -> tuple[str, str]:
         """Return ``(normal_prompt, state_suffix)`` for the active skin.
 
@@ -11853,7 +11902,13 @@ class HermesCLI:
         except Exception:
             pass
 
-        self.show_banner()
+        if not self.semi_quiet:
+            self.show_banner()
+        else:
+            # In semi-quiet interactive mode, just print a minimal header
+            self._console_print(f"[dim]Hermes Agent — semi-quiet mode[/dim]")
+            self._console_print()
+
         # Surface any active supply-chain security advisories right after the
         # welcome banner. Quiet/single-query paths call this themselves.
         self._show_security_advisories()
@@ -14206,6 +14261,7 @@ def main(
     max_turns: int = None,
     verbose: bool = False,
     quiet: bool = False,
+    semi_quiet: bool = False,
     compact: bool = False,
     list_tools: bool = False,
     list_toolsets: bool = False,
@@ -14233,6 +14289,8 @@ def main(
         base_url: Base URL for the API
         max_turns: Maximum tool-calling iterations (default: 60)
         verbose: Enable verbose logging
+        quiet: Suppress all output except final response (machine-readable mode)
+        semi_quiet: Suppress banner but show agent activity and compact stats
         compact: Use compact display mode
         list_tools: List available tools and exit
         list_toolsets: List available toolsets and exit
@@ -14250,6 +14308,7 @@ def main(
         python cli.py --resume 20260225_143052_a1b2c3  # Resume session
         python cli.py -w                         # Start in isolated git worktree
         python cli.py -w -q "Fix issue #123"     # Single query in worktree
+        python cli.py --semi-quiet -q "Help"     # No banner, show activity, compact stats
     """
     global _active_worktree
 
@@ -14332,6 +14391,7 @@ def main(
         max_turns=max_turns,
         verbose=verbose,
         compact=compact,
+        semi_quiet=semi_quiet,
         resume=resume,
         checkpoints=checkpoints,
         pass_session_id=pass_session_id,
@@ -14478,6 +14538,52 @@ def main(
                     # Ensure proper exit code for automation wrappers
                     sys.exit(1 if isinstance(result, dict) and result.get("failed") else 0)
             
+            # Exit with error code if credentials or agent init fails
+            sys.exit(1)
+        elif semi_quiet:
+            # Semi-quiet mode: suppress banner but show agent activity.
+            # Display query, agent work, and compact session stats.
+            cli.tool_progress_mode = "new"  # Show only new tool completions
+            if cli._ensure_runtime_credentials():
+                effective_query = query
+                if single_query_images:
+                    effective_query = cli._preprocess_images_with_vision(
+                        query,
+                        single_query_images,
+                        announce=True,
+                    )
+                turn_route = cli._resolve_turn_agent_config(effective_query)
+                if turn_route["signature"] != cli._active_agent_route_signature:
+                    cli.agent = None
+                if cli._init_agent(
+                    model_override=turn_route["model"],
+                    runtime_override=turn_route["runtime"],
+                    request_overrides=turn_route.get("request_overrides"),
+                ):
+                    cli.agent.quiet_mode = False
+                    cli.agent.suppress_status_output = False
+                    cli.agent._semi_quiet_mode = True  # Flag to suppress extra messages
+                    # Keep streaming callbacks enabled for semi-quiet mode
+                    result = cli.agent.run_conversation(
+                        user_message=effective_query,
+                        conversation_history=cli.conversation_history,
+                    )
+                    # Sync session_id if mid-run compression created a
+                    # continuation session.
+                    if (
+                        getattr(cli.agent, "session_id", None)
+                        and cli.agent.session_id != cli.session_id
+                    ):
+                        cli.session_id = cli.agent.session_id
+                    # Close the streaming box if it's still open
+                    if getattr(cli, '_stream_box_opened', False):
+                        cli._flush_stream()
+                    # Print compact session stats (like quiet mode but to stdout)
+                    cli._print_compact_exit_summary()
+
+                    # Ensure proper exit code
+                    sys.exit(1 if isinstance(result, dict) and result.get("failed") else 0)
+
             # Exit with error code if credentials or agent init fails
             sys.exit(1)
         else:

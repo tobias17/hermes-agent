@@ -1659,7 +1659,7 @@ class AIAgent:
                 child.interrupt(message)
             except Exception as e:
                 logger.debug("Failed to propagate interrupt to child agent: %s", e)
-        if not self.quiet_mode:
+        if not self.quiet_mode and not getattr(self, '_semi_quiet_mode', False):
             print("\n⚡ Interrupt requested" + (f": '{message[:40]}...'" if message and len(message) > 40 else f": '{message}'" if message else ""))
 
     def clear_interrupt(self) -> None:
@@ -2150,7 +2150,7 @@ class AIAgent:
         if last_todo_response:
             # Replay the items into the store (replace mode)
             self._todo_store.write(last_todo_response, merge=False)
-            if not self.quiet_mode:
+            if not self.quiet_mode and not getattr(self, '_semi_quiet_mode', False):
                 self._vprint(f"{self.log_prefix}📋 Restored {len(last_todo_response)} todo item(s) from history")
         _set_interrupt(False)
 

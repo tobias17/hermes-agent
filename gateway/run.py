@@ -631,7 +631,7 @@ if _config_path.exists():
                 "container_memory": "TERMINAL_CONTAINER_MEMORY",
                 "container_disk": "TERMINAL_CONTAINER_DISK",
                 "container_persistent": "TERMINAL_CONTAINER_PERSISTENT",
-                "docker_volumes": "TERMINAL_DOCKER_VOLUMES",
+                "docker_volumes": "TERMINAL_DOCKER_VOLUMES",  # skip if env already set
                 "docker_env": "TERMINAL_DOCKER_ENV",
                 "docker_mount_cwd_to_workspace": "TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE",
                 "docker_run_as_host_user": "TERMINAL_DOCKER_RUN_AS_HOST_USER",
@@ -646,6 +646,10 @@ if _config_path.exists():
                     # Writing the raw placeholder here would just be noise.
                     # Only bridge explicit absolute paths from config.yaml.
                     if _cfg_key == "cwd" and str(_val) in {".", "auto", "cwd"}:
+                        continue
+                    # TERMINAL_DOCKER_VOLUMES is per-call: never overwrite a
+                    # pre-existing env var so the user can export it dynamically.
+                    if _env_var == "TERMINAL_DOCKER_VOLUMES" and _env_var in os.environ:
                         continue
                     # Expand shell tilde in cwd so subprocess.Popen never
                     # receives a literal "~/" which the kernel rejects.

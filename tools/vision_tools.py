@@ -37,6 +37,64 @@ from pathlib import Path
 from typing import Any, Awaitable, Dict, Optional
 from urllib.parse import urlparse
 import httpx
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_container_path(container_path: str) -> str:
+    """Translate a container filesystem path to its host equivalent.
+
+    When the terminal backend is Docker, the agent may reference files using
+    container paths (e.g. ``/workspace/screenshot.png``).  The vision tool
+    runs on the host, so we need to map those back through the volume mounts.
+
+    Returns the translated host path if a mapping is found, otherwise returns
+    the original path unchanged.
+    """
+    logger.debug("[container-path] input: %r", container_path)
+    if not container_path or not container_path.startswith("/"):
+        return container_path
+
+    host_path = None
+
+    # 1. User-configured volume mounts (TERMINAL_DOCKER_VOLUMES)
+    try:
+        raw = os.environ.get("TERMINAL_DOCKER_VOLUMES", "[]").strip()
+        logger.debug("[container-path] TERMINAL_DOCKER_VOLUMES raw: %r", raw)
+        mounts = json.loads(raw) if raw else []
+        if isinstance(mounts, list):
+            logger.debug("[container-path] parsed mounts: %s", mounts)
+            for entry in mounts:
+                if ":" not in str(entry):
+                    continue
+                host_part, container_part = str(entry).split(":", 1)
+                logger.debug("[container-path] checking mount %s:%s against %s", host_part, container_part, container_path)
+                if container_path == container_part or container_path.startswith(container_part.rstrip("/") + "/"):
+                    remainder = container_path[len(container_part.rstrip("/")):].lstrip("/")
+                    host_path = os.path.join(host_part, remainder)
+                    logger.debug("[container-path] MATCH → %s", host_path)
+                    break
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.debug("[container-path] failed to parse TERMINAL_DOCKER_VOLUMES: %s", e)
+
+    # 2. docker_mount_cwd_to_workspace: /workspace → TERMINAL_CWD
+    if host_path is None:
+        mount_flag = os.environ.get("TERMINAL_DOCKER_MOUNT_CWD_TO_WORKSPACE", "")
+        terminal_cwd = os.environ.get("TERMINAL_CWD")
+        logger.debug("[container-path] MOUNT_CWD flag=%r, TERMINAL_CWD=%r", mount_flag, terminal_cwd)
+        if mount_flag.lower() in {"true", "1", "yes"}:
+            if terminal_cwd and (container_path == "/workspace" or container_path.startswith("/workspace/")):
+                host_path = os.path.join(terminal_cwd, container_path[len("/workspace"):])
+                logger.debug("[container-path] workspace mapping → %s", host_path)
+
+    result = host_path if host_path else container_path
+    if result != container_path:
+        logger.info("[container-path] %s → %s", container_path, result)
+    else:
+        logger.debug("[container-path] no mapping found, keeping %s", container_path)
+    return result
+
+
 from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 from hermes_constants import get_hermes_dir
 from tools.debug_helpers import DebugSession
@@ -562,6 +620,7 @@ async def _vision_analyze_native(
         resolved_url = image_url
         if resolved_url.startswith("file://"):
             resolved_url = resolved_url[len("file://"):]
+        resolved_url = _resolve_container_path(resolved_url)
         local_path = Path(os.path.expanduser(resolved_url))
 
         if local_path.is_file():
@@ -701,6 +760,7 @@ async def vision_analyze_tool(
         resolved_url = image_url
         if resolved_url.startswith("file://"):
             resolved_url = resolved_url[len("file://"):]
+        resolved_url = _resolve_container_path(resolved_url)
         local_path = Path(os.path.expanduser(resolved_url))
         if local_path.is_file():
             # Local file path (e.g. from platform image cache) -- skip download
@@ -1201,6 +1261,7 @@ async def video_analyze_tool(
         resolved_url = video_url
         if resolved_url.startswith("file://"):
             resolved_url = resolved_url[len("file://"):]
+        resolved_url = _resolve_container_path(resolved_url)
         local_path = Path(os.path.expanduser(resolved_url))
 
         if local_path.is_file():
